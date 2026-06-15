@@ -1,0 +1,966 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/ollama/ollama/agent/skills"
+	agenttools "github.com/ollama/ollama/agent/tools"
+	"github.com/ollama/ollama/api"
+)
+
+type chatSlashCommand struct {
+	name        string
+	description string
+}
+
+type chatCompletion struct {
+	value       string
+	label       string
+	description string
+	directory   bool
+}
+
+const maxInputBoxBodyLines = 6
+
+var chatSlashCommands = []chatSlashCommand{
+	{name: "/copy", description: "copy latest model output"},
+	{name: "/copy-all", description: "copy all model output"},
+	{name: "/clear", description: "clear this chat"},
+	{name: "/tools", description: "show available tools"},
+	{name: "/model", description: "switch models"},
+	{name: "/history", description: "show prompt message history"},
+	{name: "/skills", description: "show or import installed skills"},
+	{name: "/new", description: "start a new chat"},
+	{name: "/resume", description: "resume a saved chat"},
+	{name: "/system", description: "toggle or set system prompt"},
+	{name: "/think", description: "set thinking mode"},
+	{name: "/verbose", description: "toggle model metrics"},
+	{name: "/compact", description: "summarize older context"},
+	{name: "/help", description: "show commands"},
+	{name: "/bye", description: "exit"},
+}
+
+func (m *chatModel) handleSubmit() (tea.Model, tea.Cmd) {
+	input := strings.TrimSpace(string(m.input))
+	if selected, ok := m.selectedSlashCommand(); ok {
+		input = selected
+	}
+	m.input = nil
+	m.inputCursor = 0
+	m.inputCursorSet = false
+	m.complete = 0
+	m.resetPromptHistoryCursor()
+	if input == "" {
+		return *m, nil
+	}
+
+	if m.running || m.compacting {
+		m.queued = append(m.queued, input)
+		m.status = "queued"
+		return *m, nil
+	}
+
+	return m.submitInput(input)
+}
+
+func (m chatModel) selectedSlashCommand() (string, bool) {
+	input := strings.TrimSpace(string(m.input))
+	if !strings.HasPrefix(input, "/") {
+		return "", false
+	}
+	completions := m.slashCompletions()
+	if len(completions) == 0 || !completionIsSelectable(completions) {
+		return "", false
+	}
+	return completions[clamp(m.complete, 0, len(completions)-1)].value, true
+}
+
+func (m *chatModel) submitInput(input string) (tea.Model, tea.Cmd) {
+	switch {
+	case input == "/bye" || input == "/exit":
+		m.quitting = true
+		return *m, tea.Quit
+	case input == "/?" || input == "/help":
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "system", content: m.helpSummary()}))
+		return *m, nil
+	case strings.HasPrefix(input, "/? ") || strings.HasPrefix(input, "/help "):
+		return m.handleLegacyHelpCommand(input)
+	case input == "/copy":
+		return m.copyModelOutput(false)
+	case input == "/copy-all":
+		return m.copyModelOutput(true)
+	case input == "/clear":
+		return m.resetChat("cleared")
+	case input == "/tools":
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "system", content: m.toolsSummary()}))
+		return *m, nil
+	case input == "/model" || strings.HasPrefix(input, "/model "):
+		filter := strings.TrimSpace(strings.TrimPrefix(input, "/model"))
+		return m.openModelPicker(filter)
+	case input == "/load" || strings.HasPrefix(input, "/load "):
+		return m.handleLegacyLoadCommand(input)
+	case input == "/think":
+		return m.openThinkPicker()
+	case strings.HasPrefix(input, "/think "):
+		return m.handleThinkCommand(strings.TrimSpace(strings.TrimPrefix(input, "/think")))
+	case input == "/set" || strings.HasPrefix(input, "/set "):
+		return m.handleLegacySetCommand(input)
+	case input == "/show" || strings.HasPrefix(input, "/show "):
+		return m.handleLegacyShowCommand(input)
+	case input == "/history":
+		return m.openHistoryPopup()
+	case input == "/skills" || strings.HasPrefix(input, "/skills "):
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "system", content: m.handleSkillsCommand(input)}))
+		return *m, nil
+	case input == "/new":
+		return m.resetChat("new chat")
+	case input == "/resume":
+		return m.openResumePicker()
+	case input == "/system" || strings.HasPrefix(input, "/system "):
+		return m.handleSystemCommand(input)
+	case input == "/verbose" || strings.HasPrefix(input, "/verbose "):
+		return m.handleVerboseCommand(input)
+	case input == "/compact":
+		return m.startManualCompaction()
+	case strings.HasPrefix(input, "/"):
+		if skill, request, ok := m.skillTrigger(input); ok {
+			manualMessages, err := agenttools.ManualSkillMessages(skill, request, len(m.messages)+1)
+			if err != nil {
+				m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: err.Error(), err: err.Error()}))
+				return *m, nil
+			}
+			return m.startRunWithMessages(input, manualMessages, "")
+		}
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: fmt.Sprintf("Unknown command %q", strings.Fields(input)[0])}))
+		return *m, nil
+	}
+
+	return m.startRun(input)
+}
+
+func (m *chatModel) handleSystemCommand(input string) (tea.Model, tea.Cmd) {
+	arg := strings.TrimSpace(strings.TrimPrefix(input, "/system"))
+	if arg == "" {
+		m.systemPromptDisabled = !m.systemPromptDisabled
+		state := "on"
+		if m.systemPromptDisabled {
+			state = "off"
+		}
+		m.status = "cache will break by turning system prompt " + state
+		return *m, nil
+	}
+	m.opts.SystemPrompt = arg
+	m.systemPromptDisabled = false
+	m.status = "system prompt set; cache will break"
+	return *m, nil
+}
+
+func (m *chatModel) handleVerboseCommand(input string) (tea.Model, tea.Cmd) {
+	arg := strings.TrimSpace(strings.TrimPrefix(input, "/verbose"))
+	switch strings.ToLower(arg) {
+	case "":
+		m.opts.Verbose = !m.opts.Verbose
+	case "on", "true", "1":
+		m.opts.Verbose = true
+	case "off", "false", "0":
+		m.opts.Verbose = false
+	default:
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: `Usage: /verbose [on|off]`}))
+		m.status = "error"
+		return *m, nil
+	}
+	if m.opts.Verbose {
+		m.status = "verbose on"
+	} else {
+		m.status = "verbose off"
+	}
+	return *m, nil
+}
+
+func initialPromptHistory(ctx context.Context, opts ChatOptions) []string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if store, ok := opts.Store.(chatPromptHistoryStore); ok && store != nil {
+		prompts, err := store.ListUserMessages(ctx, maxPromptHistory)
+		if err == nil {
+			return normalizePromptHistory(prompts)
+		}
+	}
+
+	var prompts []string
+	for _, msg := range opts.Messages {
+		if msg.Role == "user" {
+			prompts = append(prompts, msg.Content)
+		}
+	}
+	return normalizePromptHistory(prompts)
+}
+
+func normalizePromptHistory(prompts []string) []string {
+	history := make([]string, 0, min(len(prompts), maxPromptHistory))
+	for _, prompt := range prompts {
+		prompt = strings.TrimSpace(prompt)
+		if prompt == "" || strings.HasPrefix(prompt, chatCompactionSummaryPrefix) {
+			continue
+		}
+		history = append(history, prompt)
+	}
+	if len(history) > maxPromptHistory {
+		history = history[len(history)-maxPromptHistory:]
+	}
+	return history
+}
+
+func (m *chatModel) addPromptHistory(prompt string) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return
+	}
+	m.promptHistory = append(m.promptHistory, prompt)
+	if len(m.promptHistory) > maxPromptHistory {
+		m.promptHistory = m.promptHistory[len(m.promptHistory)-maxPromptHistory:]
+	}
+	m.resetPromptHistoryCursor()
+}
+
+func (m *chatModel) movePromptHistory(delta int) bool {
+	if len(m.promptHistory) == 0 || delta == 0 {
+		return false
+	}
+	if !m.promptActive {
+		if delta > 0 {
+			return false
+		}
+		m.promptDraft = slices.Clone(m.input)
+		m.promptCursor = len(m.promptHistory) - 1
+		m.promptActive = true
+	} else {
+		m.promptCursor += delta
+		if m.promptCursor >= len(m.promptHistory) {
+			m.input = slices.Clone(m.promptDraft)
+			m.inputCursor = len(m.input)
+			m.inputCursorSet = true
+			m.resetPromptHistoryCursor()
+			m.complete = 0
+			return true
+		}
+		if m.promptCursor < 0 {
+			m.promptCursor = 0
+		}
+	}
+
+	m.input = []rune(m.promptHistory[m.promptCursor])
+	m.inputCursor = len(m.input)
+	m.inputCursorSet = true
+	m.complete = 0
+	return true
+}
+
+func (m *chatModel) resetPromptHistoryCursor() {
+	m.promptActive = false
+	m.promptCursor = 0
+	m.promptDraft = nil
+}
+
+func (m *chatModel) insertInputNewline() {
+	m.insertInputRunes([]rune{'\n'})
+}
+
+func (m *chatModel) insertInputRunes(runes []rune) {
+	if len(runes) == 0 {
+		return
+	}
+	m.resetPromptHistoryCursor()
+	m.disarmQuit()
+	cursor := m.normalizedInputCursor()
+	next := make([]rune, 0, len(m.input)+len(runes))
+	next = append(next, m.input[:cursor]...)
+	next = append(next, runes...)
+	next = append(next, m.input[cursor:]...)
+	m.input = next
+	m.inputCursor = cursor + len(runes)
+	m.inputCursorSet = true
+	m.complete = 0
+}
+
+func (m *chatModel) deleteInputBackward() {
+	cursor := m.normalizedInputCursor()
+	if cursor <= 0 {
+		return
+	}
+	m.input = append(slices.Clone(m.input[:cursor-1]), m.input[cursor:]...)
+	m.inputCursor = cursor - 1
+	m.inputCursorSet = true
+	m.complete = 0
+}
+
+func (m *chatModel) deleteInputWordBackward() {
+	cursor := m.normalizedInputCursor()
+	if cursor <= 0 {
+		return
+	}
+	start := previousInputWordStart(m.input, cursor)
+	m.input = append(slices.Clone(m.input[:start]), m.input[cursor:]...)
+	m.inputCursor = start
+	m.inputCursorSet = true
+	m.complete = 0
+}
+
+func previousInputWordStart(input []rune, cursor int) int {
+	end := clamp(cursor, 0, len(input))
+	for end > 0 && unicode.IsSpace(input[end-1]) {
+		end--
+	}
+	start := end
+	for start > 0 && !unicode.IsSpace(input[start-1]) {
+		start--
+	}
+	return start
+}
+
+func (m *chatModel) moveInputCursorHorizontal(delta int) bool {
+	if delta == 0 {
+		return false
+	}
+	cursor := clamp(m.normalizedInputCursor()+delta, 0, len(m.input))
+	if cursor == m.normalizedInputCursor() {
+		return false
+	}
+	m.inputCursor = cursor
+	m.inputCursorSet = true
+	m.resetPromptHistoryCursor()
+	m.complete = 0
+	return true
+}
+
+func (m *chatModel) moveInputCursorVertical(delta int) bool {
+	if delta == 0 || len(m.input) == 0 {
+		return false
+	}
+	cursor := m.normalizedInputCursor()
+	lineStart, lineEnd := inputLineBounds(m.input, cursor)
+	column := cursor - lineStart
+	var targetStart, targetEnd int
+	if delta < 0 {
+		if lineStart == 0 {
+			return false
+		}
+		targetEnd = lineStart - 1
+		targetStart, _ = inputLineBounds(m.input, targetEnd)
+	} else {
+		if lineEnd >= len(m.input) {
+			return false
+		}
+		targetStart = lineEnd + 1
+		_, targetEnd = inputLineBounds(m.input, targetStart)
+	}
+	target := min(targetStart+column, targetEnd)
+	m.inputCursor = target
+	m.inputCursorSet = true
+	m.resetPromptHistoryCursor()
+	m.complete = 0
+	return true
+}
+
+func inputLineBounds(input []rune, cursor int) (int, int) {
+	cursor = clamp(cursor, 0, len(input))
+	start := cursor
+	for start > 0 && input[start-1] != '\n' {
+		start--
+	}
+	end := cursor
+	for end < len(input) && input[end] != '\n' {
+		end++
+	}
+	return start, end
+}
+
+func (m chatModel) normalizedInputCursor() int {
+	if !m.inputCursorSet {
+		return len(m.input)
+	}
+	return clamp(m.inputCursor, 0, len(m.input))
+}
+
+func inputWithCursor(input []rune, cursor int) string {
+	cursor = clamp(cursor, 0, len(input))
+	next := make([]rune, 0, len(input)+1)
+	next = append(next, input[:cursor]...)
+	next = append(next, '█')
+	next = append(next, input[cursor:]...)
+	return string(next)
+}
+
+func isShiftEnterCSI(msg tea.Msg) bool {
+	switch fmt.Sprint(msg) {
+	case "?CSI[49 51 59 50 117]?", // \x1b[13;2u
+		"?CSI[49 51 59 50 126]?",          // \x1b[13;2~
+		"?CSI[50 55 59 50 59 49 51 126]?": // \x1b[27;2;13~
+		return true
+	default:
+		return false
+	}
+}
+
+func renderInputBoxLines(input string, cursor int, width, maxBodyLines int) []string {
+	if width < 1 {
+		width = 1
+	}
+	if maxBodyLines < 1 {
+		maxBodyLines = 1
+	}
+	body := wrapChatText("> "+inputWithCursor([]rune(input), cursor), width)
+	if len(body) > maxBodyLines {
+		body = slices.Clone(body[len(body)-maxBodyLines:])
+		body[0] = truncateInputLine("> ... "+body[0], width)
+	}
+	for i, line := range body {
+		body[i] = chatUserStyle.Render(line)
+	}
+
+	lines := make([]string, 0, len(body)+2)
+	lines = append(lines, chatInputBorderStyle.Render(strings.Repeat("─", width)))
+	lines = append(lines, body...)
+	lines = append(lines, chatInputBorderStyle.Render(strings.Repeat("─", width)))
+	return lines
+}
+
+func truncateInputLine(line string, width int) string {
+	if width <= 0 {
+		return line
+	}
+	runes := []rune(line)
+	if len(runes) <= width {
+		return line
+	}
+	return string(runes[:width])
+}
+
+func renderPromptRow(text string, width int) []string {
+	if width < 20 {
+		width = 20
+	}
+	lines := wrapChatText(text, width)
+	for i, line := range lines {
+		lines[i] = chatUserStyle.Render(line)
+	}
+	return lines
+}
+
+func (m chatModel) slashCommandLines(width int) []string {
+	return m.renderCompletions(m.slashCompletions(), width)
+}
+
+func (m chatModel) completionLines(width int) []string {
+	return m.renderCompletions(m.completions(), width)
+}
+
+func (m chatModel) renderCompletions(completions []chatCompletion, width int) []string {
+	if len(completions) == 0 {
+		return nil
+	}
+	selected := clamp(m.complete, 0, len(completions)-1)
+	start, end := completionWindow(len(completions), selected, m.completionVisibleLimit(len(completions)))
+	completions = completions[start:end]
+
+	nameWidth := 0
+	for _, completion := range completions {
+		nameWidth = max(nameWidth, lipgloss.Width(completion.label))
+	}
+
+	lines := make([]string, 0, len(completions))
+	for i, completion := range completions {
+		marker := "  "
+		if start+i == selected {
+			marker = "› "
+		}
+		name := chatCommandNameStyle.Render(completion.label)
+		padding := strings.Repeat(" ", max(1, nameWidth-lipgloss.Width(completion.label)+2))
+		line := marker + name + padding + chatMetaStyle.Render(completion.description)
+		lines = append(lines, truncateRenderedLine(line, width))
+	}
+	return lines
+}
+
+func (m chatModel) completionVisibleLimit(total int) int {
+	if strings.HasPrefix(strings.TrimSpace(string(m.input)), "/") {
+		return min(maxSlashCompletions, total)
+	}
+	return total
+}
+
+func completionWindow(total, selected, limit int) (int, int) {
+	if total <= 0 || limit <= 0 || limit >= total {
+		return 0, total
+	}
+	selected = clamp(selected, 0, total-1)
+	start := selected - limit + 1
+	if start < 0 {
+		start = 0
+	}
+	end := start + limit
+	if end > total {
+		end = total
+		start = max(0, end-limit)
+	}
+	return start, end
+}
+
+func (m chatModel) completions() []chatCompletion {
+	if completions := m.slashCompletions(); len(completions) > 0 {
+		return completions
+	}
+	return m.mentionCompletions()
+}
+
+func (m chatModel) slashCompletions() []chatCompletion {
+	input := strings.TrimSpace(string(m.input))
+	if !strings.HasPrefix(input, "/") {
+		return nil
+	}
+
+	commands := matchingSlashCommands(input)
+	skillCompletions := m.skillSlashCompletions(input)
+	if len(commands) == 0 && len(skillCompletions) == 0 {
+		return []chatCompletion{{label: "No matching commands"}}
+	}
+
+	completions := make([]chatCompletion, 0, len(commands)+len(skillCompletions))
+	for _, command := range commands {
+		completions = append(completions, chatCompletion{
+			value:       command.name,
+			label:       command.name,
+			description: command.description,
+		})
+	}
+	completions = append(completions, skillCompletions...)
+	return completions
+}
+
+func matchingSlashCommands(input string) []chatSlashCommand {
+	prefix := strings.ToLower(strings.TrimSpace(input))
+	if prefix == "" {
+		return nil
+	}
+
+	var commands []chatSlashCommand
+	for _, command := range chatSlashCommands {
+		if strings.HasPrefix(command.name, prefix) {
+			commands = append(commands, command)
+		}
+	}
+	return commands
+}
+
+func (m chatModel) mentionCompletions() []chatCompletion {
+	input := string(m.input)
+	_, query, ok := activeMentionToken(input)
+	if !ok {
+		return nil
+	}
+
+	workingDir := m.currentWorkingDir()
+	if strings.TrimSpace(workingDir) == "" {
+		var err error
+		workingDir, err = os.Getwd()
+		if err != nil {
+			return []chatCompletion{{label: "No working directory"}}
+		}
+	}
+
+	dirPart, prefix := splitMentionQuery(query)
+	dir, err := resolveCompletionDir(workingDir, dirPart)
+	if err != nil {
+		return []chatCompletion{{label: "No matching files"}}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []chatCompletion{{label: "No matching files"}}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].IsDir() != entries[j].IsDir() {
+			return entries[i].IsDir()
+		}
+		return strings.ToLower(entries[i].Name()) < strings.ToLower(entries[j].Name())
+	})
+
+	includeHidden := strings.HasPrefix(prefix, ".")
+	completions := make([]chatCompletion, 0, 8)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !includeHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) {
+			continue
+		}
+		value := filepath.ToSlash(filepath.Join(dirPart, name))
+		label := "@" + value
+		description := "file"
+		if entry.IsDir() {
+			value += "/"
+			label += "/"
+			description = "directory"
+		}
+		completions = append(completions, chatCompletion{
+			value:       value,
+			label:       label,
+			description: description,
+			directory:   entry.IsDir(),
+		})
+		if len(completions) >= 8 {
+			break
+		}
+	}
+	if len(completions) == 0 {
+		return []chatCompletion{{label: "No matching files"}}
+	}
+	return completions
+}
+
+func activeMentionToken(input string) (int, string, bool) {
+	runes := []rune(input)
+	start := len(runes)
+	for start > 0 && !unicode.IsSpace(runes[start-1]) {
+		start--
+	}
+	token := string(runes[start:])
+	if !strings.HasPrefix(token, "@") {
+		return 0, "", false
+	}
+	return start, token[1:], true
+}
+
+func splitMentionQuery(query string) (string, string) {
+	query = filepath.ToSlash(query)
+	index := strings.LastIndex(query, "/")
+	if index < 0 {
+		return ".", query
+	}
+	return query[:index+1], query[index+1:]
+}
+
+func resolveCompletionDir(workingDir, dir string) (string, error) {
+	if filepath.IsAbs(dir) {
+		return "", fmt.Errorf("absolute paths are not allowed")
+	}
+	base := workingDir
+	if base == "" {
+		base = "."
+	}
+	base, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	resolved := filepath.Clean(filepath.Join(base, dir))
+	rel, err := filepath.Rel(base, resolved)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes working directory")
+	}
+	return resolved, nil
+}
+
+func (m *chatModel) moveCompletion(delta int) bool {
+	completions := m.completions()
+	if len(completions) == 0 || !completionIsSelectable(completions) {
+		return false
+	}
+	m.complete = (m.complete + delta) % len(completions)
+	if m.complete < 0 {
+		m.complete += len(completions)
+	}
+	return true
+}
+
+func (m *chatModel) applyCompletion() bool {
+	completions := m.completions()
+	if len(completions) == 0 || !completionIsSelectable(completions) {
+		return false
+	}
+	m.resetPromptHistoryCursor()
+	selected := completions[clamp(m.complete, 0, len(completions)-1)]
+	input := string(m.input)
+	if strings.HasPrefix(strings.TrimSpace(input), "/") {
+		m.input = []rune(selected.value)
+		m.inputCursor = len(m.input)
+		m.inputCursorSet = true
+		m.complete = 0
+		return true
+	}
+
+	start, _, ok := activeMentionToken(input)
+	if !ok {
+		return false
+	}
+	suffix := ""
+	if !selected.directory {
+		suffix = " "
+	}
+	next := string([]rune(input)[:start]) + "@" + selected.value + suffix
+	m.input = []rune(next)
+	m.inputCursor = len(m.input)
+	m.inputCursorSet = true
+	m.complete = 0
+	return true
+}
+
+func completionIsSelectable(completions []chatCompletion) bool {
+	return len(completions) > 0 && completions[0].value != ""
+}
+
+func (m chatModel) helpSummary() string {
+	return strings.Join([]string{
+		"**Commands**",
+		"",
+		"- `/copy`: copy latest model output",
+		"- `/copy-all`: copy all model output",
+		"- `/tools`: show available tools",
+		"- `/model`: switch models",
+		"- `/think`: set thinking mode",
+		"- `/history`: show prompt message history",
+		"- `/skills`: show or import skills",
+		"- `/<skill>`: run the next message with a skill",
+		"- `/new`: start a new chat",
+		"- `/resume`: resume a saved chat",
+		"- `/system`: toggle or set system prompt",
+		"- `/verbose`: toggle model metrics",
+		"- `/compact`: summarize older context",
+		"- `/clear`: clear this chat",
+		"- `/bye`: exit",
+		"",
+		"**Shortcuts**",
+		"",
+		"- `ctrl+o`: toggle tool output and details",
+		"- `shift+enter`: insert a newline",
+		"- `shift+tab`: toggle permission mode",
+		"- `↑/↓`: previous or next prompt",
+		"- `mouse wheel`, `pgup/pgdn`, `home/end`: scroll transcript",
+		"- `shift+drag`: select text to copy (`option+drag` in iTerm2)",
+	}, "\n")
+}
+
+func (m chatModel) toolsSummary() string {
+	if m.opts.Tools == nil || len(m.opts.Tools.Names()) == 0 {
+		return "No tools are available for this model."
+	}
+	var b strings.Builder
+	b.WriteString("Available tools:\n\n")
+	for _, name := range m.opts.Tools.Names() {
+		tool, _ := m.opts.Tools.Get(name)
+		b.WriteString("- **")
+		b.WriteString(name)
+		b.WriteString("**")
+		if tool != nil && tool.Description() != "" {
+			b.WriteString(": ")
+			b.WriteString(tool.Description())
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m *chatModel) copyModelOutput(all bool) (tea.Model, tea.Cmd) {
+	content := m.modelOutputContent(all)
+	if strings.TrimSpace(content) == "" {
+		m.status = "nothing to copy"
+		return *m, nil
+	}
+	if m.opts.Clipboard == nil {
+		m.status = "copy unavailable"
+		return *m, nil
+	}
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := m.opts.Clipboard(ctx, content); err != nil {
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: fmt.Sprintf("Could not copy output: %v", err), err: err.Error()}))
+		m.status = "copy failed"
+		return *m, nil
+	}
+	if all {
+		m.status = "copied all output"
+	} else {
+		m.status = "copied latest output"
+	}
+	return *m, nil
+}
+
+func (m chatModel) modelOutputContent(all bool) string {
+	if all {
+		return strings.Join(m.assistantOutputs(), "\n\n")
+	}
+	outputs := m.assistantOutputs()
+	if len(outputs) == 0 {
+		return ""
+	}
+	return outputs[len(outputs)-1]
+}
+
+func (m chatModel) assistantOutputs() []string {
+	var outputs []string
+	for _, msg := range m.messages {
+		if msg.Role != "assistant" {
+			continue
+		}
+		content := strings.TrimRight(msg.Content, "\n")
+		if strings.TrimSpace(content) != "" {
+			outputs = append(outputs, content)
+		}
+	}
+	if len(outputs) > 0 {
+		return outputs
+	}
+
+	for _, entry := range m.entries {
+		if entry.role != "assistant" {
+			continue
+		}
+		content := strings.TrimRight(entry.content, "\n")
+		if strings.TrimSpace(content) != "" {
+			outputs = append(outputs, content)
+		}
+	}
+	return outputs
+}
+
+func (m chatModel) historyMessages() []api.Message {
+	var messages []api.Message
+	if systemPrompt := strings.TrimSpace(m.systemPrompt("")); systemPrompt != "" {
+		messages = append(messages, api.Message{Role: "system", Content: systemPrompt})
+	}
+	return append(messages, m.messages...)
+}
+
+func (m chatModel) skillsSummary() string {
+	if m.opts.Skills == nil || m.opts.Skills.Empty() {
+		return "No skills are installed.\n\nImport skills with `/skills import claude`, `/skills import codex`, `/skills import pi`, or `/skills import all`."
+	}
+	return m.opts.Skills.SummaryMarkdown() + "\n\nImport more with `/skills import claude`, `/skills import codex`, `/skills import pi`, or `/skills import all`."
+}
+
+func (m *chatModel) handleSkillsCommand(input string) string {
+	fields := strings.Fields(input)
+	if len(fields) == 1 {
+		return m.skillsSummary()
+	}
+	if len(fields) >= 2 && fields[1] == "import" {
+		return m.importSkills(fields[2:])
+	}
+	return "Usage:\n\n/skills\n/skills import claude|codex|pi|agents|all [--force]"
+}
+
+func (m *chatModel) importSkills(args []string) string {
+	source := "all"
+	force := false
+	for _, arg := range args {
+		switch arg {
+		case "--force":
+			force = true
+		default:
+			if strings.TrimSpace(arg) != "" {
+				source = arg
+			}
+		}
+	}
+
+	results, err := skills.Import(source, force)
+	if err != nil {
+		return err.Error()
+	}
+	catalog, err := skills.LoadDefault()
+	if err != nil {
+		return fmt.Sprintf("imported skills but could not reload catalog: %v", err)
+	}
+	if m.opts.Skills != nil {
+		*m.opts.Skills = *catalog
+		catalog = m.opts.Skills
+	} else {
+		m.opts.Skills = catalog
+	}
+	if m.opts.Tools != nil && !catalog.Empty() {
+		m.opts.Tools.Register(agenttools.NewSkill(catalog))
+	}
+	if m.opts.SystemPromptForModel != nil {
+		m.opts.SystemPrompt = m.opts.SystemPromptForModel(m.ctx, m.opts.Model, m.opts.Tools)
+	}
+
+	if len(results) == 0 {
+		return fmt.Sprintf("No skills found for %s.", source)
+	}
+	var imported, skipped int
+	var lines []string
+	for _, result := range results {
+		name := result.Skill.Name
+		if name == "" {
+			name = result.From
+		}
+		if result.Skipped {
+			skipped++
+			line := "skipped " + name
+			if result.Error != "" {
+				line += " (" + result.Error + ")"
+			}
+			lines = append(lines, line)
+			continue
+		}
+		imported++
+		lines = append(lines, "imported "+name)
+	}
+	lines = append(lines, "", fmt.Sprintf("%d imported, %d skipped", imported, skipped))
+	return strings.Join(lines, "\n")
+}
+
+func (m chatModel) systemPrompt(extra string) string {
+	var parts []string
+	if !m.systemPromptDisabled && strings.TrimSpace(m.opts.SystemPrompt) != "" {
+		parts = append(parts, strings.TrimSpace(m.opts.SystemPrompt))
+	}
+	if strings.TrimSpace(extra) != "" {
+		parts = append(parts, strings.TrimSpace(extra))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func (m chatModel) skillTrigger(input string) (skills.Skill, string, bool) {
+	if m.opts.Skills == nil || m.opts.Skills.Empty() {
+		return skills.Skill{}, "", false
+	}
+	command, rest, _ := strings.Cut(strings.TrimSpace(input), " ")
+	name := strings.TrimPrefix(command, "/")
+	skill, ok := m.opts.Skills.Find(name)
+	return skill, strings.TrimSpace(rest), ok
+}
+
+func (m chatModel) skillSlashCompletions(input string) []chatCompletion {
+	if m.opts.Skills == nil || m.opts.Skills.Empty() {
+		return nil
+	}
+	prefix := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(input)), "/")
+	var completions []chatCompletion
+	for _, skill := range m.opts.Skills.Skills {
+		if !strings.HasPrefix(skill.Name, prefix) {
+			continue
+		}
+		completions = append(completions, chatCompletion{
+			value:       "/" + skill.Name,
+			label:       "/" + skill.Name,
+			description: skill.Description,
+		})
+	}
+	return completions
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -17,7 +18,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -26,7 +26,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/containerd/console"
@@ -38,6 +37,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 
+	"github.com/ollama/ollama/agent/chatstore"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/launch"
@@ -49,13 +49,11 @@ import (
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/parser"
 	"github.com/ollama/ollama/progress"
-	"github.com/ollama/ollama/readline"
 	"github.com/ollama/ollama/runner"
 	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
-	xcmd "github.com/ollama/ollama/x/cmd"
 	xcreate "github.com/ollama/ollama/x/create"
 	xcreateclient "github.com/ollama/ollama/x/create/client"
 	"github.com/ollama/ollama/x/imagegen"
@@ -570,17 +568,13 @@ func loadOrUnloadModel(cmd *cobra.Command, opts *runOptions) error {
 			}
 		}
 
-		if opts.ShowConnect {
+		if opts.ShowConnect && !isCloud {
 			p.StopAndClear()
 			remoteModel := info.RemoteModel
 			if remoteModel == "" {
 				remoteModel = opts.Model
 			}
-			if isCloud {
-				fmt.Fprintf(os.Stderr, "Connecting to '%s' on 'ollama.com' ⚡\n", remoteModel)
-			} else {
-				fmt.Fprintf(os.Stderr, "Connecting to '%s' on '%s'\n", remoteModel, info.RemoteHost)
-			}
+			fmt.Fprintf(os.Stderr, "Connecting to '%s' on '%s'\n", remoteModel, info.RemoteHost)
 		}
 
 		return nil
@@ -713,7 +707,6 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	interactive := true
 
 	opts := runOptions{
-		Model:       args[0],
 		WordWrap:    os.Getenv("TERM") == "xterm-256color",
 		Options:     map[string]any{},
 		ShowConnect: true,
@@ -752,6 +745,55 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	opts.HideThinking = hidethinking
+	if cmd.Flags().Lookup("resume") != nil {
+		resume, err := cmd.Flags().GetBool("resume")
+		if err != nil {
+			return err
+		}
+		opts.Resume = resume
+	}
+	if cmd.Flags().Lookup("headless") != nil {
+		headless, err := cmd.Flags().GetBool("headless")
+		if err != nil {
+			return err
+		}
+		opts.Headless = headless
+	}
+	if cmd.Flags().Lookup("auto-approve-tools") != nil {
+		autoApproveTools, err := cmd.Flags().GetBool("auto-approve-tools")
+		if err != nil {
+			return err
+		}
+		opts.AutoApproveTools = autoApproveTools
+	}
+	if cmd.Flags().Lookup("experimental-yolo") != nil {
+		experimentalYolo, err := cmd.Flags().GetBool("experimental-yolo")
+		if err != nil {
+			return err
+		}
+		opts.AutoApproveTools = opts.AutoApproveTools || experimentalYolo
+	}
+	if cmd.Flags().Lookup("skill") != nil {
+		skill, err := cmd.Flags().GetString("skill")
+		if err != nil {
+			return err
+		}
+		opts.Skill = skill
+	}
+	if cmd.Flags().Lookup("verbose") != nil {
+		verbose, err := cmd.Flags().GetBool("verbose")
+		if err != nil {
+			return err
+		}
+		opts.Verbose = verbose
+	}
+	if len(args) == 0 {
+		if !opts.Resume {
+			return errors.New("model is required")
+		}
+	} else {
+		opts.Model = args[0]
+	}
 
 	keepAlive, err := cmd.Flags().GetString("keepalive")
 	if err != nil {
@@ -765,7 +807,10 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		opts.KeepAlive = &api.Duration{Duration: d}
 	}
 
-	prompts := args[1:]
+	var prompts []string
+	if len(args) > 1 {
+		prompts = args[1:]
+	}
 	// prepend stdin to the prompt if provided
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		in, err := io.ReadAll(os.Stdin)
@@ -790,6 +835,16 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	if !term.IsTerminal(int(os.Stdout.Fd())) {
 		interactive = false
 	}
+	if opts.Resume && !interactive && !opts.Headless {
+		return errors.New("--resume requires an interactive terminal and cannot be used with a prompt or redirected input/output")
+	}
+	if opts.Resume && opts.Model == "" {
+		modelName, err := resumeModelFromLatestChat(cmd.Context())
+		if err != nil {
+			return err
+		}
+		opts.Model = modelName
+	}
 
 	nowrap, err := cmd.Flags().GetBool("nowordwrap")
 	if err != nil {
@@ -804,7 +859,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	name := args[0]
+	name := opts.Model
 	requestedCloud := modelref.HasExplicitCloudSource(name)
 
 	info, err := func() (*api.ShowResponse, error) {
@@ -885,10 +940,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return imagegen.RunCLI(cmd, name, opts.Prompt, interactive, opts.KeepAlive)
 	}
 
-	// Check for experimental flag
-	isExperimental, _ := cmd.Flags().GetBool("experimental")
-	yoloMode, _ := cmd.Flags().GetBool("experimental-yolo")
-	enableWebsearch, _ := cmd.Flags().GetBool("experimental-websearch")
+	if opts.Headless {
+		return runAgentHeadless(cmd, opts)
+	}
 
 	if interactive {
 		if err := loadOrUnloadModel(cmd, &opts); err != nil {
@@ -904,32 +958,44 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
-		for _, msg := range info.Messages {
-			switch msg.Role {
-			case "user":
-				fmt.Printf(">>> %s\n", msg.Content)
-			case "assistant":
-				state := &displayResponseState{}
-				displayResponse(msg.Content, opts.WordWrap, state)
-				fmt.Println()
-				fmt.Println()
-			}
-		}
+		contextWindowTokens := contextWindowTokensForRun(cmd.Context(), client, opts.Model, opts.ContextWindowTokens)
 
-		// Use experimental agent loop with tools
-		if isExperimental {
-			return xcmd.GenerateInteractive(cmd, opts.Model, opts.WordWrap, opts.Options, opts.Think, opts.HideThinking, opts.KeepAlive, yoloMode, enableWebsearch)
-		}
-
-		return generateInteractive(cmd, opts)
+		agentOpts := agentOptionsFromRunOptions(opts)
+		agentOpts.ContextWindowTokens = contextWindowTokens
+		return GenerateAgentTUI(cmd, agentOpts)
 	}
-	if err := generate(cmd, opts); err != nil {
+
+	return runAgentHeadless(cmd, opts)
+}
+
+func runAgentHeadless(cmd *cobra.Command, opts runOptions) error {
+	if err := GenerateAgentHeadless(cmd, agentOptionsFromRunOptions(opts)); err != nil {
 		if handleCloudAuthorizationError(err) {
 			return nil
 		}
 		return err
 	}
 	return nil
+}
+
+func resumeModelFromLatestChat(ctx context.Context) (string, error) {
+	store, err := chatstore.New("")
+	if err != nil {
+		return "", fmt.Errorf("chat resume unavailable: %w", err)
+	}
+	defer store.Close()
+
+	chat, err := store.LatestChat(ctx)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("no saved chat to resume; pass a model to start a new chat")
+		}
+		return "", fmt.Errorf("could not resume chat: %w", err)
+	}
+	if strings.TrimSpace(chat.Model) == "" {
+		return "", errors.New("latest saved chat has no model; pass a model to start a new chat")
+	}
+	return chat.Model, nil
 }
 
 func SigninHandler(cmd *cobra.Command, args []string) error {
@@ -1582,24 +1648,28 @@ func PullHandler(cmd *cobra.Command, args []string) error {
 	return client.Pull(cmd.Context(), &request, fn)
 }
 
-type generateContextKey string
-
 type runOptions struct {
-	Model          string
-	ParentModel    string
-	LoadedMessages []api.Message
-	Prompt         string
-	Messages       []api.Message
-	WordWrap       bool
-	Format         string
-	System         string
-	Images         []api.ImageData
-	Options        map[string]any
-	MultiModal     bool
-	KeepAlive      *api.Duration
-	Think          *api.ThinkValue
-	HideThinking   bool
-	ShowConnect    bool
+	Model               string
+	ParentModel         string
+	LoadedMessages      []api.Message
+	Prompt              string
+	Messages            []api.Message
+	WordWrap            bool
+	Format              string
+	System              string
+	Images              []api.ImageData
+	Options             map[string]any
+	MultiModal          bool
+	KeepAlive           *api.Duration
+	Think               *api.ThinkValue
+	HideThinking        bool
+	ShowConnect         bool
+	ContextWindowTokens int
+	Resume              bool
+	Headless            bool
+	AutoApproveTools    bool
+	Verbose             bool
+	Skill               string
 }
 
 func (r runOptions) Copy() runOptions {
@@ -1636,361 +1706,127 @@ func (r runOptions) Copy() runOptions {
 	}
 
 	return runOptions{
-		Model:          r.Model,
-		ParentModel:    r.ParentModel,
-		LoadedMessages: loadedMessages,
-		Prompt:         r.Prompt,
-		Messages:       messages,
-		WordWrap:       r.WordWrap,
-		Format:         r.Format,
-		System:         r.System,
-		Images:         images,
-		Options:        opts,
-		MultiModal:     r.MultiModal,
-		KeepAlive:      r.KeepAlive,
-		Think:          think,
-		HideThinking:   r.HideThinking,
-		ShowConnect:    r.ShowConnect,
+		Model:               r.Model,
+		ParentModel:         r.ParentModel,
+		LoadedMessages:      loadedMessages,
+		Prompt:              r.Prompt,
+		Messages:            messages,
+		WordWrap:            r.WordWrap,
+		Format:              r.Format,
+		System:              r.System,
+		Images:              images,
+		Options:             opts,
+		MultiModal:          r.MultiModal,
+		KeepAlive:           r.KeepAlive,
+		Think:               think,
+		HideThinking:        r.HideThinking,
+		ShowConnect:         r.ShowConnect,
+		ContextWindowTokens: r.ContextWindowTokens,
+		Resume:              r.Resume,
+		Headless:            r.Headless,
+		AutoApproveTools:    r.AutoApproveTools,
+		Verbose:             r.Verbose,
+		Skill:               r.Skill,
 	}
 }
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
+	opts.ContextWindowTokens = contextWindowTokensFromShowResponse(info)
 }
 
-type displayResponseState struct {
-	lineLength int
-	wordBuffer string
-}
-
-func displayResponse(content string, wordWrap bool, state *displayResponseState) {
-	termWidth, _, _ := term.GetSize(int(os.Stdout.Fd()))
-	if termWidth == 0 {
-		termWidth = 80
+func contextWindowTokensFromShowResponse(info *api.ShowResponse) int {
+	if info == nil {
+		return 0
 	}
-	if wordWrap && termWidth >= 10 {
-		for _, ch := range content {
-			if state.lineLength+1 > termWidth-5 {
-				if runewidth.StringWidth(state.wordBuffer) > termWidth-10 {
-					fmt.Printf("%s%c", state.wordBuffer, ch)
-					state.wordBuffer = ""
-					state.lineLength = 0
-					continue
-				}
+	if info.Details.ContextLength > 0 {
+		return info.Details.ContextLength
+	}
+	if info.ModelInfo == nil {
+		return 0
+	}
+	arch, _ := info.ModelInfo["general.architecture"].(string)
+	if arch == "" {
+		return 0
+	}
+	switch v := info.ModelInfo[fmt.Sprintf("%s.context_length", arch)].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case float32:
+		return int(v)
+	default:
+		return 0
+	}
+}
 
-				// backtrack the length of the last word and clear to the end of the line
-				a := runewidth.StringWidth(state.wordBuffer)
-				if a > 0 {
-					fmt.Printf("\x1b[%dD", a)
-				}
-				fmt.Printf("\x1b[K\n")
-				fmt.Printf("%s%c", state.wordBuffer, ch)
-				chWidth := runewidth.RuneWidth(ch)
-
-				state.lineLength = runewidth.StringWidth(state.wordBuffer) + chWidth
-			} else {
-				fmt.Print(string(ch))
-				state.lineLength += runewidth.RuneWidth(ch)
-				if runewidth.RuneWidth(ch) >= 2 {
-					state.wordBuffer = ""
-					continue
-				}
-
-				switch ch {
-				case ' ', '\t':
-					state.wordBuffer = ""
-				case '\n', '\r':
-					state.lineLength = 0
-					state.wordBuffer = ""
-				default:
-					state.wordBuffer += string(ch)
-				}
+func contextWindowTokensForRun(ctx context.Context, client *api.Client, modelName string, fallback int) int {
+	if client == nil || strings.TrimSpace(modelName) == "" {
+		return fallback
+	}
+	if running, err := client.ListRunning(ctx); err == nil {
+		if contextLength := contextWindowTokensFromRunningModels(running.Models, modelName); contextLength > 0 {
+			return contextLength
+		}
+	}
+	if modelref.HasExplicitCloudSource(modelName) {
+		if info, err := client.Show(ctx, &api.ShowRequest{Model: modelName}); err == nil {
+			if contextLength := contextWindowTokensFromShowResponse(info); contextLength > 0 {
+				return contextLength
 			}
 		}
-	} else {
-		fmt.Printf("%s%s", state.wordBuffer, content)
-		if len(state.wordBuffer) > 0 {
-			state.wordBuffer = ""
-		}
 	}
+	return fallback
 }
 
-func thinkingOutputOpeningText(plainText bool) string {
-	text := "Thinking...\n"
-
-	if plainText {
-		return text
+func contextWindowTokensFromRunningModels(models []api.ProcessModelResponse, modelName string) int {
+	for _, running := range models {
+		if running.ContextLength > 0 && runningModelMatchesName(running, modelName) {
+			return running.ContextLength
+		}
 	}
-
-	return readline.ColorGrey + readline.ColorBold + text + readline.ColorDefault + readline.ColorGrey
+	return 0
 }
 
-func thinkingOutputClosingText(plainText bool) string {
-	text := "...done thinking.\n\n"
-
-	if plainText {
-		return text
+func runningModelMatchesName(running api.ProcessModelResponse, modelName string) bool {
+	for _, candidate := range []string{running.Name, running.Model} {
+		if modelNameMatches(candidate, modelName) {
+			return true
+		}
 	}
-
-	return readline.ColorGrey + readline.ColorBold + text + readline.ColorDefault
+	return false
 }
 
-func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
-	client, err := api.ClientFromEnvironment()
-	if err != nil {
-		return nil, err
+func modelNameMatches(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
 	}
+	if a == b {
+		return true
+	}
+	return model.ParseName(a).DisplayShortest() == model.ParseName(b).DisplayShortest()
+}
 
-	p := progress.NewProgress(os.Stderr)
-	defer p.StopAndClear()
-
-	spinner := progress.NewSpinner("")
-	p.Add("", spinner)
-
-	cancelCtx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
-
-	var state *displayResponseState = &displayResponseState{}
-	var thinkingContent strings.Builder
-	var latest api.ChatResponse
-	var fullResponse strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
-
-	role := "assistant"
-
-	fn := func(response api.ChatResponse) error {
-		if response.Message.Content != "" || !opts.HideThinking {
-			p.StopAndClear()
-		}
-
-		latest = response
-
-		role = response.Message.Role
-		if response.Message.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(false))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Message.Thinking)
-			displayResponse(response.Message.Thinking, opts.WordWrap, state)
-		}
-
-		content := response.Message.Content
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.Message.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(false))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
-		}
-		// purposefully not putting thinking blocks in the response, which would
-		// only be needed if we later added tool calling to the cli (they get
-		// filtered out anyway since current models don't expect them unless you're
-		// about to finish some tool calls)
-		fullResponse.WriteString(content)
-
-		if response.Message.ToolCalls != nil {
-			toolCalls := response.Message.ToolCalls
-			if len(toolCalls) > 0 {
-				fmt.Print(renderToolCalls(toolCalls, false))
-			}
-		}
-
-		displayResponse(content, opts.WordWrap, state)
-
+func runCommandArgs(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
 		return nil
 	}
-
-	if opts.Format == "json" {
-		opts.Format = `"` + opts.Format + `"`
-	}
-
-	req := &api.ChatRequest{
-		Model:    opts.Model,
-		Messages: opts.Messages,
-		Format:   json.RawMessage(opts.Format),
-		Options:  opts.Options,
-		Think:    opts.Think,
-	}
-
-	if opts.KeepAlive != nil {
-		req.KeepAlive = opts.KeepAlive
-	}
-
-	if err := client.Chat(cancelCtx, req, fn); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, nil
-		}
-
-		// this error should ideally be wrapped properly by the client
-		if strings.Contains(err.Error(), "upstream error") {
-			p.StopAndClear()
-			fmt.Println("An error occurred while processing your message. Please try again.")
-			fmt.Println()
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	if len(opts.Messages) > 0 {
-		fmt.Println()
-		fmt.Println()
-	}
-
-	verbose, err := cmd.Flags().GetBool("verbose")
-	if err != nil {
-		return nil, err
-	}
-
-	if verbose {
-		latest.Summary()
-	}
-
-	return &api.Message{Role: role, Thinking: thinkingContent.String(), Content: fullResponse.String()}, nil
-}
-
-func generate(cmd *cobra.Command, opts runOptions) error {
-	client, err := api.ClientFromEnvironment()
-	if err != nil {
-		return err
-	}
-
-	p := progress.NewProgress(os.Stderr)
-	defer p.StopAndClear()
-
-	spinner := progress.NewSpinner("")
-	p.Add("", spinner)
-
-	var latest api.GenerateResponse
-
-	generateContext, ok := cmd.Context().Value(generateContextKey("context")).([]int)
-	if !ok {
-		generateContext = []int{}
-	}
-
-	ctx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
-
-	var state *displayResponseState = &displayResponseState{}
-	var thinkingContent strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
-
-	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
-
-	fn := func(response api.GenerateResponse) error {
-		latest = response
-		content := response.Response
-
-		if response.Response != "" || !opts.HideThinking {
-			p.StopAndClear()
-		}
-
-		if response.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(plainText))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Thinking)
-			displayResponse(response.Thinking, opts.WordWrap, state)
-		}
-
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(plainText))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
-		}
-
-		displayResponse(content, opts.WordWrap, state)
-
-		if response.ToolCalls != nil {
-			toolCalls := response.ToolCalls
-			if len(toolCalls) > 0 {
-				fmt.Print(renderToolCalls(toolCalls, plainText))
-			}
-		}
-
-		return nil
-	}
-
-	if opts.MultiModal {
-		opts.Prompt, opts.Images, err = extractFileData(opts.Prompt)
+	if flag := cmd.Flags().Lookup("resume"); flag != nil {
+		resume, err := cmd.Flags().GetBool("resume")
 		if err != nil {
 			return err
 		}
-	}
-
-	if opts.Format == "json" {
-		opts.Format = `"` + opts.Format + `"`
-	}
-
-	request := api.GenerateRequest{
-		Model:     opts.Model,
-		Prompt:    opts.Prompt,
-		Context:   generateContext,
-		Images:    opts.Images,
-		Format:    json.RawMessage(opts.Format),
-		System:    opts.System,
-		Options:   opts.Options,
-		KeepAlive: opts.KeepAlive,
-		Think:     opts.Think,
-	}
-
-	if err := client.Generate(ctx, &request, fn); err != nil {
-		if errors.Is(err, context.Canceled) {
+		if resume {
 			return nil
 		}
-		return err
 	}
-
-	if opts.Prompt != "" {
-		fmt.Println()
-		fmt.Println()
-	}
-
-	if !latest.Done {
-		return nil
-	}
-
-	verbose, err := cmd.Flags().GetBool("verbose")
-	if err != nil {
-		return err
-	}
-
-	if verbose {
-		latest.Summary()
-	}
-
-	ctx = context.WithValue(cmd.Context(), generateContextKey("context"), latest.Context)
-	cmd.SetContext(ctx)
-
-	return nil
+	return cobra.MinimumNArgs(1)(cmd, args)
 }
 
 func RunServer(_ *cobra.Command, _ []string) error {
@@ -2207,8 +2043,14 @@ func launchInteractiveModel(cmd *cobra.Command, modelName string) error {
 	if err := loadOrUnloadModel(cmd, &opts); err != nil {
 		return fmt.Errorf("error loading model: %w", err)
 	}
-	if err := generateInteractive(cmd, opts); err != nil {
-		return fmt.Errorf("error running model: %w", err)
+
+	agentOpts := agentOptionsFromRunOptions(opts)
+	agentOpts.ContextWindowTokens = contextWindowTokensForRun(cmd.Context(), client, opts.Model, opts.ContextWindowTokens)
+	if err := GenerateAgentTUI(cmd, agentOpts); err != nil {
+		if handleCloudAuthorizationError(err) {
+			return nil
+		}
+		return fmt.Errorf("error running agent: %w", err)
 	}
 	return nil
 }
@@ -2396,9 +2238,9 @@ func NewCLI() *cobra.Command {
 	showCmd.Flags().BoolP("verbose", "v", false, "Show detailed model information")
 
 	runCmd := &cobra.Command{
-		Use:     "run MODEL [PROMPT]",
+		Use:     "run [MODEL] [PROMPT]",
 		Short:   "Run a model",
-		Args:    cobra.MinimumNArgs(1),
+		Args:    runCommandArgs,
 		PreRunE: checkServerHeartbeat,
 		RunE:    RunHandler,
 	}
@@ -2411,11 +2253,18 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().String("think", "", "Enable thinking mode: true/false or high/medium/low for supported models")
 	runCmd.Flags().Lookup("think").NoOptDefVal = "true"
 	runCmd.Flags().Bool("hidethinking", false, "Hide thinking output (if provided)")
+	runCmd.Flags().Bool("resume", false, "Resume the latest persisted chat")
+	runCmd.Flags().Bool("headless", false, "Run without the agent TUI")
+	runCmd.Flags().Bool("auto-approve-tools", false, "Allow agent tools to run without prompting")
+	runCmd.Flags().Bool("experimental-yolo", false, "Deprecated: use --auto-approve-tools")
+	runCmd.Flags().String("skill", "", "Run the prompt with an installed agent skill")
 	runCmd.Flags().Bool("truncate", false, "For embedding models: truncate inputs exceeding context length (default: true). Set --truncate=false to error instead")
 	runCmd.Flags().Int("dimensions", 0, "Truncate output embeddings to specified dimension (embedding models only)")
-	runCmd.Flags().Bool("experimental", false, "Enable experimental agent loop with tools")
-	runCmd.Flags().Bool("experimental-yolo", false, "Skip all tool approval prompts (use with caution)")
-	runCmd.Flags().Bool("experimental-websearch", false, "Enable web search tool in experimental mode")
+	runCmd.Flags().Bool("experimental", false, "Deprecated: agent chat is enabled by default")
+	runCmd.Flags().Bool("experimental-websearch", false, "Deprecated: web tools are enabled by default when available")
+	runCmd.Flags().MarkHidden("experimental-yolo")
+	runCmd.Flags().MarkHidden("experimental")
+	runCmd.Flags().MarkHidden("experimental-websearch")
 
 	// Image generation flags (width, height, steps, seed, etc.)
 	imagegen.RegisterFlags(runCmd)
@@ -2658,30 +2507,4 @@ func inferThinkingOption(caps *[]model.Capability, runOpts *runOptions, explicit
 	}
 
 	return nil, nil
-}
-
-func renderToolCalls(toolCalls []api.ToolCall, plainText bool) string {
-	out := ""
-	formatExplanation := ""
-	formatValues := ""
-	if !plainText {
-		formatExplanation = readline.ColorGrey + readline.ColorBold
-		formatValues = readline.ColorDefault
-		out += formatExplanation
-	}
-	for i, toolCall := range toolCalls {
-		argsAsJSON, err := json.Marshal(toolCall.Function.Arguments)
-		if err != nil {
-			return ""
-		}
-		if i > 0 {
-			out += "\n"
-		}
-		// all tool calls are unexpected since we don't currently support registering any in the CLI
-		out += fmt.Sprintf("  Model called a non-existent function '%s()' with arguments: %s", formatValues+toolCall.Function.Name+formatExplanation, formatValues+string(argsAsJSON)+formatExplanation)
-	}
-	if !plainText {
-		out += readline.ColorDefault
-	}
-	return out
 }
